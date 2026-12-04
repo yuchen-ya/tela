@@ -23,6 +23,7 @@ struct h3_engine {
   const h3::engine::KeyframeInputs* active_keyframes = nullptr;
   int active_prompt_frames = 0;
   bool is_ready = false;
+  bool staged_lifecycle = false;
   std::string gpu_name;
   h3_progress_fn progress_fn = nullptr;
   void* progress_ctx = nullptr;

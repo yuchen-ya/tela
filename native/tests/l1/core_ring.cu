@@ -112,6 +112,48 @@ void check_overlap() {
   }
 }
 
+void check_staged_bytes(int spin_ms) {
+  constexpr int count = 16, slots = 2;
+  constexpr std::size_t slot_bytes = 8 * MiB;
+  std::vector<std::byte> host(64 * MiB);
+  std::mt19937_64 random(19);
+  for (std::size_t i = 0; i < host.size() / 8; ++i) reinterpret_cast<std::uint64_t*>(host.data())[i] = random();
+  Pieces pieces;
+  pieces.slot_bytes = slot_bytes;
+  pieces.staged = true;
+  for (int p = 0; p < count; ++p) {
+    std::vector<Copy> copies;
+    for (std::size_t offset = 0; offset + 512 * 1024 < slot_bytes;) {
+      const std::size_t bytes = (random() % (slot_bytes / 3) + 4096) / 256 * 256;
+      if (offset + bytes > slot_bytes) break;
+      copies.push_back({host.data() + random() % (host.size() - bytes), offset, bytes});
+      offset += bytes + 4096;
+    }
+    pieces.copies.push_back(copies);
+  }
+  h3::Arena device_arena;
+  device_arena.resize(slots * slot_bytes);
+  auto* device = static_cast<std::byte*>(device_arena.at(0));
+  auto stream = h3::gpu::Stream::create(false, true);
+  std::vector<std::vector<std::byte>> got(count, std::vector<std::byte>(slot_bytes));
+  {
+    Ring ring(pieces, slots, device, stream);
+    ring.prefetch();
+    for (int p = 0; p < count; ++p) {
+      auto guard = ring.lease(p);
+      if (spin_ms) spin<<<1, 1, 0, stream>>>(spin_ms * 1000000ull);
+      for (const Copy& c : pieces.copies[p])
+        CUDA_CHECK(cudaMemcpyAsync(got[p].data() + c.offset, guard.ptr + c.offset, c.bytes, cudaMemcpyDeviceToHost, stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+  }
+  int wrong = 0;
+  for (int p = 0; p < count; ++p)
+    for (const Copy& c : pieces.copies[p]) wrong += std::memcmp(got[p].data() + c.offset, c.host, c.bytes) != 0;
+  std::printf("staged bytes: compute %d ms per piece, %d copies wrong\n", spin_ms, wrong);
+  require(wrong == 0, "a staged piece's bytes in its slot differ from the pageable host copy");
+}
+
 }  // namespace
 
 int main() {
@@ -119,5 +161,7 @@ int main() {
     check_bytes(0);
     check_bytes(30);
     check_overlap();
+    check_staged_bytes(0);
+    check_staged_bytes(30);
   });
 }

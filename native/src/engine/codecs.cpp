@@ -355,6 +355,10 @@ void Codecs::finish_encode() {
     impl_->set_text(nullptr);
     impl_->video_enc.reset();
     impl_->audio.reset();
+    impl_->prefix.reset();
+    impl_->prefix_sheets.clear();
+    impl_->prefix_vkeep.clear();
+    impl_->prefix_picture_label.clear();
     if (had_text) {
       perf::state().text_evictions.fetch_add(1, std::memory_order_relaxed);
       log("codecs", "evicted text_encoder after encode");

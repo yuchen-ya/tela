@@ -1,4 +1,5 @@
 #include "models/h3/dit_sampler_internal.h"
+#include "models/h3/dit_weights_internal.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -580,10 +581,18 @@ void allocate_dit_heap(Model& model, const Request& request, const plan::Setting
   constexpr std::size_t ctx_overhead = std::size_t(450) << 20;
   const std::size_t fixed_vram = ctx_overhead + model.branch_heap.mapped();
   const std::size_t cap = model.vram_budget > fixed_vram ? model.vram_budget - fixed_vram : 0;
+#ifdef _WIN32
+  constexpr std::size_t k_wddm_auto_headroom = std::size_t(2304) << 20;
+  const std::size_t auto_hw_budget = hw_budget_bytes > k_wddm_auto_headroom ? hw_budget_bytes - k_wddm_auto_headroom : 0;
+  const std::size_t raw_budget_bytes = model.vram_budget > 0 ? std::min(hw_budget_bytes, cap) : auto_hw_budget;
+#else
   const std::size_t raw_budget_bytes = model.vram_budget > 0 ? std::min(hw_budget_bytes, cap) : hw_budget_bytes;
+#endif
   const std::size_t budget_bytes = raw_budget_bytes > extra_vram ? raw_budget_bytes - extra_vram : 0;
   constexpr std::size_t safety_bytes = std::size_t(512) << 20;
   const std::size_t heap_used = model.heap.used();
+  const auto* tail = detail::tail_backing_of(model);
+  const bool has_unpinned_tail = (tail != nullptr && tail->tail_start_block < block_count);
 
   auto commit_resident = [&](std::size_t keep_bytes, std::size_t floor_bytes) {
     const std::size_t need_arena = std::max(slots.peak(), floor_bytes);
@@ -601,7 +610,7 @@ void allocate_dit_heap(Model& model, const Request& request, const plan::Setting
     slots.place_into(model.arena, floor_bytes);
   };
   const bool fits_with_stage = heap_used == 0 || heap_used + std::max(dit_peak, stage_bytes) + safety_bytes <= budget_bytes;
-  if (fits_with_stage || heap_used + dit_peak + safety_bytes <= budget_bytes) {
+  if (!has_unpinned_tail && (fits_with_stage || heap_used + dit_peak + safety_bytes <= budget_bytes)) {
     model.resident_blocks = block_count;
     model.stream_pieces = {};
     if (pl.ref_stage_bytes > 0) {
@@ -620,7 +629,8 @@ void allocate_dit_heap(Model& model, const Request& request, const plan::Setting
     const std::size_t arena_bytes = slots.peak();
 
     int resident = 0;
-    for (int r = block_count - 1; r >= 0; --r) {
+    const int r_top = has_unpinned_tail ? tail->tail_start_block : (block_count - 1);
+    for (int r = r_top; r >= 0; --r) {
       const std::size_t keep = r > 0 ? w.block_offset[r] : w.non_block_bytes;
       if (keep + arena_bytes + safety_bytes <= budget_bytes) { resident = r; break; }
     }
@@ -637,12 +647,19 @@ void allocate_dit_heap(Model& model, const Request& request, const plan::Setting
     model.stream_pieces.slot_bytes = slot_bytes;
     model.stream_pieces.copies.clear();
     model.stream_pieces.copies.reserve(block_count - resident);
-    for (int blk = resident; blk < block_count; ++blk)
-      model.stream_pieces.copies.push_back({Copy{.host = model.heap.host_at(w.block_offset[blk]), .offset = 0, .bytes = w.block_bytes[blk]}});
+    for (int blk = resident; blk < block_count; ++blk) {
+      if (has_unpinned_tail && blk >= tail->tail_start_block) {
+        model.stream_pieces.copies.push_back(tail->block_copies[blk]);
+      } else {
+        model.stream_pieces.copies.push_back({Copy{.host = model.heap.host_at(w.block_offset[blk]), .offset = 0, .bytes = w.block_bytes[blk]}});
+      }
+    }
+    model.stream_pieces.staged = has_unpinned_tail;
     log("dit_stream",
-        std::format("resident={}/{} streamed={} ring_mib={:.1f} arena_mib={:.1f} heap_mib={:.1f}",
-                    resident, block_count, block_count - resident, double(ring_bytes) / (1024.0 * 1024.0),
-                    double(model.arena.capacity()) / (1024.0 * 1024.0), double(model.heap.mapped()) / (1024.0 * 1024.0)));
+        std::format("resident={}/{} streamed={} staged={} ring_mib={:.1f} arena_mib={:.1f} heap_mib={:.1f}",
+                    resident, block_count, block_count - resident, has_unpinned_tail ? "yes" : "no",
+                    double(ring_bytes) / (1024.0 * 1024.0), double(model.arena.capacity()) / (1024.0 * 1024.0),
+                    double(model.heap.mapped()) / (1024.0 * 1024.0)));
   }
   if (!pl.has_mask) b.latents.mask = nullptr;
 }

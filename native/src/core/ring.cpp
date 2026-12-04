@@ -3,11 +3,16 @@
 #include "core/check.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "core/pinned_uploader.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdlib>
+#include <exception>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace h3 {
 namespace {
@@ -22,6 +27,19 @@ bool within_pin_limit(std::size_t bytes) {
   return mb > 0 && bytes <= (std::size_t(mb) << 20);
 }
 }
+
+struct Ring::Staged {
+  int cuda_dev = 0;
+  std::shared_ptr<PinnedUploader> uploader;
+  std::mutex mu;
+  std::condition_variable cv;
+  int enqueued = 0;
+  int released = 0;
+  bool started = false;
+  bool stop = false;
+  std::exception_ptr err;
+  std::thread worker;
+};
 
 Pinned::Pinned(std::size_t bytes, UnpinnedTag) {
   if (bytes == 0) throw std::invalid_argument("Pinned: size must be nonzero");
@@ -91,6 +109,12 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
         throw std::invalid_argument("Ring: a copy does not fit its slot");
   cudaEvent_t start = nullptr;
   try {
+    if (pieces_.staged) {
+      if (!pieces_.uploader) pieces_.uploader = std::make_shared<PinnedUploader>("ring_staged_unpinned");
+      staged_ = std::make_unique<Staged>();
+      CUDA_CHECK(cudaGetDevice(&staged_->cuda_dev));
+      staged_->uploader = pieces_.uploader;
+    }
     CUDA_CHECK(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking));
     copied_.assign(pieces.copies.size(), nullptr);
     freed_.assign(pieces.copies.size(), nullptr);
@@ -104,6 +128,7 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
     start = nullptr;
     CUDA_CHECK(err);
   } catch (...) {
+    staged_.reset();
     if (start) cudaEventDestroy(start);
     for (auto* events : {&copied_, &freed_})
       for (cudaEvent_t event : *events)
@@ -114,10 +139,67 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
 }
 
 Ring::~Ring() noexcept {
+  if (staged_) {
+    {
+      std::lock_guard<std::mutex> lk(staged_->mu);
+      staged_->stop = true;
+    }
+    staged_->cv.notify_all();
+    if (staged_->worker.joinable()) staged_->worker.join();
+    if (staged_->uploader) staged_->uploader->drain();
+    staged_.reset();
+  }
   gpu::drain_teardown(copy_);
   for (auto* events : {&copied_, &freed_})
-    for (cudaEvent_t event : *events) cudaEventDestroy(event);
+    for (cudaEvent_t event : *events)
+      if (event) cudaEventDestroy(event);
   if (copy_) cudaStreamDestroy(copy_);
+}
+
+void Ring::start_staged() {
+  if (!staged_ || staged_->started) return;
+  staged_->started = true;
+  staged_->worker = std::thread([this] { run_staged_uploader(); });
+}
+
+void Ring::run_staged_uploader() {
+  Staged& st = *staged_;
+  try {
+    CUDA_CHECK(cudaSetDevice(st.cuda_dev));
+    const int count = int(pieces_.copies.size());
+    for (int piece = 0; piece < count; ++piece) {
+      if (piece >= slots_) {
+        {
+          std::unique_lock<std::mutex> lk(st.mu);
+          st.cv.wait(lk, [&] { return st.released > piece - slots_ || st.stop; });
+          if (st.stop) return;
+        }
+        CUDA_CHECK(cudaStreamWaitEvent(copy_, freed_[piece - slots_]));
+      }
+      std::byte* dev_slot = device_ + std::size_t(piece % slots_) * pieces_.slot_bytes;
+      for (const Copy& copy : pieces_.copies[piece]) {
+        st.uploader->upload(dev_slot + copy.offset, copy.host, copy.bytes, copy_);
+      }
+      CUDA_CHECK(cudaEventRecord(copied_[piece], copy_));
+      {
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.enqueued = piece + 1;
+      }
+      st.cv.notify_all();
+    }
+  } catch (...) {
+    {
+      std::lock_guard<std::mutex> lk(st.mu);
+      st.err = std::current_exception();
+      st.stop = true;
+    }
+    st.cv.notify_all();
+  }
+}
+
+void Ring::prefetch() {
+  if (staged_) start_staged();
+  else issue();
 }
 
 void Ring::issue() {
@@ -147,6 +229,19 @@ void Ring::issue_nothrow() noexcept {
 const std::byte* Ring::acquire(int piece) {
   if (piece < 0 || piece >= int(pieces_.copies.size()))
     throw std::out_of_range("Ring::acquire: no piece " + std::to_string(piece));
+  if (staged_) {
+    if (piece >= released_ + slots_)
+      throw std::logic_error("Ring::acquire: piece " + std::to_string(piece) + " waits for piece " +
+                             std::to_string(piece - slots_) + " to be released");
+    start_staged();
+    {
+      std::unique_lock<std::mutex> lk(staged_->mu);
+      staged_->cv.wait(lk, [&] { return staged_->enqueued > piece || staged_->err != nullptr; });
+      if (staged_->err) std::rethrow_exception(staged_->err);
+    }
+    CUDA_CHECK(cudaStreamWaitEvent(compute_, copied_[piece]));
+    return slot(piece);
+  }
   issue();
   if (piece >= issued_)
     throw std::logic_error("Ring::acquire: piece " + std::to_string(piece) + " waits for piece " +
@@ -160,14 +255,30 @@ void Ring::release(int piece) {
     throw std::logic_error("Ring::release: pieces are released in order, expected " + std::to_string(released_));
   CUDA_CHECK(cudaEventRecord(freed_[piece], compute_));
   ++released_;
-  issue();
+  if (staged_) {
+    {
+      std::lock_guard<std::mutex> lk(staged_->mu);
+      staged_->released = released_;
+    }
+    staged_->cv.notify_all();
+  } else {
+    issue();
+  }
 }
 
 void Ring::release_nothrow(int piece) noexcept {
   if (piece != released_) return;
   if (cudaEventRecord(freed_[piece], compute_) != cudaSuccess) return;
   ++released_;
-  issue_nothrow();
+  if (staged_) {
+    {
+      std::lock_guard<std::mutex> lk(staged_->mu);
+      staged_->released = released_;
+    }
+    staged_->cv.notify_all();
+  } else {
+    issue_nothrow();
+  }
 }
 
 }

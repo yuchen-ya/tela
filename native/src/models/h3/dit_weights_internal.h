@@ -13,7 +13,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -25,6 +27,20 @@
 namespace h3::model::detail {
 
 inline constexpr std::string_view root = "model.diffusion_model.";
+
+struct DitTailBacking {
+  std::shared_ptr<Safetensors> checkpoint;
+  std::shared_ptr<Safetensors> overlay;
+  std::deque<std::vector<std::byte>> owned_buffers;
+  int tail_start_block = block_count;
+  std::array<std::vector<Copy>, block_count> block_copies;
+};
+
+inline const DitTailBacking* tail_backing_of(const Model& model) noexcept {
+  return static_cast<const DitTailBacking*>(model.stream_pieces.backing.get());
+}
+
+bool should_use_low_pin_tail(std::size_t total_logical_bytes, std::size_t tail_bytes);
 
 struct Load {
   const std::filesystem::path& path;

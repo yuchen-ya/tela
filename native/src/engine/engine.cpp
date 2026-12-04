@@ -55,7 +55,14 @@ std::size_t effective_budget_bytes(const h3_engine& e) {
   CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
   const std::size_t hw = free_b + e.model.arena.capacity() + e.model.heap.mapped() + e.model.branch_heap.mapped();
   constexpr std::size_t ctx_overhead = std::size_t(450) << 20;
-  if (e.options.vram_budget == 0) return hw;
+  if (e.options.vram_budget == 0) {
+#ifdef _WIN32
+    constexpr std::size_t k_wddm_headroom = std::size_t(2304) << 20;
+    return hw > k_wddm_headroom ? hw - k_wddm_headroom : 0;
+#else
+    return hw;
+#endif
+  }
   return std::min(hw, e.options.vram_budget > ctx_overhead ? e.options.vram_budget - ctx_overhead : 0);
 }
 
@@ -65,6 +72,24 @@ void park_heaps(h3_engine& e, const char* reason = nullptr) {
   if (e.model.heap.used() > 0 && !e.model.heap.is_parked()) { e.model.heap.park(e.stream); parked = true; }
   if (e.model.branch_heap.used() > 0 && !e.model.branch_heap.is_parked()) { e.model.branch_heap.park(e.stream); parked = true; }
   if (parked && reason) perf::state().record_heap_park(reason);
+}
+
+void unload_dit(h3_engine& e, const char* reason = nullptr) {
+  if (e.stream) CUDA_CHECK(cudaStreamSynchronize(e.stream));
+  const bool had_dit = e.model.heap.used() > 0 || e.model.branch_heap.used() > 0 ||
+                       e.model.refiner_pinned != nullptr || e.model.stream_pieces.backing != nullptr;
+  if (e.model.graph_cache) e.model.graph_cache->clear();
+  e.model.arena.release();
+  e.model.heap.reset();
+  e.model.branch_heap.reset();
+  e.model.refiner_pinned.reset();
+  e.model.ref_lora.reset();
+  e.model.stream_pieces = {};
+  e.stack = {};
+  if (had_dit && reason) {
+    perf::state().record_heap_park(reason);
+    log("lifecycle", std::string("unloaded DiT weights (") + reason + ")");
+  }
 }
 
 void ensure_vram(h3_engine& e, std::size_t need_bytes, std::size_t headroom_bytes, const char* reason = "ensure_vram") {
@@ -90,9 +115,13 @@ void ensure_vram(h3_engine& e, std::size_t need_bytes, std::size_t headroom_byte
 
   const auto& w = e.model.weights;
   std::size_t keep_bytes = 0;
-  if (heap_budget_bytes > 0 && e.model.heap.used() > 0) {
+  const std::size_t heap_used = e.model.heap.used();
+  if (heap_budget_bytes > 0 && heap_used > 0) {
     for (int r = model::block_count - 1; r >= 1; --r) {
-      if (w.block_offset[r] > 0 && w.block_offset[r] <= heap_budget_bytes) { keep_bytes = w.block_offset[r]; break; }
+      if (w.block_offset[r] > 0 && w.block_offset[r] <= heap_used && w.block_offset[r] <= heap_budget_bytes) {
+        keep_bytes = w.block_offset[r];
+        break;
+      }
     }
     if (keep_bytes == 0 && w.non_block_bytes > 0 && w.non_block_bytes <= heap_budget_bytes) keep_bytes = w.non_block_bytes;
   }
@@ -220,6 +249,69 @@ std::vector<lora::File> effective_loras(const Options& options, bool dwd_has_dit
   return files;
 }
 
+bool should_promote_bf16_fold(const gpu::Profile& profile, std::size_t vram_budget) {
+  if (profile.precision.weights != linear::Format::bf16) return false;
+  constexpr std::size_t k_bf16_dit_bytes = std::size_t(38) << 30;
+  std::size_t free_b = 0, total_b = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+  const std::size_t budget = vram_budget > 0 ? std::min(vram_budget, total_b) : total_b;
+  if (budget >= k_bf16_dit_bytes + (std::size_t(4) << 30)) return false;
+  const std::size_t est_tail = k_bf16_dit_bytes > budget ? k_bf16_dit_bytes - budget : 0;
+#ifdef _WIN32
+  constexpr std::size_t k_max_tail_pin = std::size_t(12) << 30;
+#else
+  constexpr std::size_t k_max_tail_pin = std::size_t(24) << 30;
+#endif
+  const std::size_t total_ram = os::host_mem_total_bytes();
+  return est_tail > k_max_tail_pin || (total_ram > 0 && k_bf16_dit_bytes + (std::size_t(16) << 30) > total_ram);
+}
+
+std::vector<lora::File> resolved_loras(const Options& options, const gpu::Profile& profile, bool dwd_has_dit,
+                                       bool* promoted_out = nullptr) {
+  std::vector<lora::File> files = effective_loras(options, dwd_has_dit);
+  bool promoted = false;
+  if (should_promote_bf16_fold(profile, options.vram_budget)) {
+    for (lora::File& f : files) {
+      if (f.apply == lora::Apply::fold) {
+        f.apply = lora::Apply::branch;
+        promoted = true;
+      }
+    }
+  }
+  if (promoted_out) *promoted_out = promoted;
+  return files;
+}
+
+std::size_t engine_held_host_bytes(const h3_engine& e) {
+  std::size_t held = 0;
+  if (e.model.heap.used() > e.model.heap.mapped()) held += e.model.heap.used();
+  if (e.model.refiner_pinned) held += e.model.refiner_pinned->size();
+  return held;
+}
+
+bool compute_staged_lifecycle(const Options& options, const gpu::Profile& profile, std::size_t already_held_host_bytes = 0) {
+  std::error_code ec;
+  std::size_t dit_bytes =
+      (!options.checkpoint.empty() && fs::is_regular_file(options.checkpoint, ec) && !ec)
+          ? fs::file_size(options.checkpoint, ec)
+          : 0;
+  if (profile.precision.weights == linear::Format::bf16)
+    dit_bytes = std::max(dit_bytes, std::size_t(38) << 30);
+  else if (profile.precision.weights == linear::Format::int8)
+    dit_bytes = std::max(dit_bytes, std::size_t(20) << 30);
+  const std::size_t te_bytes =
+      (!options.text_encoder.empty() && fs::is_regular_file(options.text_encoder, ec) && !ec)
+          ? fs::file_size(options.text_encoder, ec)
+          : (std::size_t(16) << 30);
+  const std::size_t need = dit_bytes + std::max(te_bytes, std::size_t(16) << 30);
+  const std::size_t total_ram = os::host_mem_total_bytes();
+  const std::size_t avail_ram = os::host_mem_available_bytes();
+  const std::size_t eff_avail_ram = avail_ram > 0 ? avail_ram + already_held_host_bytes : 0;
+  if (eff_avail_ram > 0 && need > eff_avail_ram) return true;
+  if (total_ram > 0 && need + (std::size_t(12) << 30) > total_ram) return true;
+  return false;
+}
+
 std::vector<lora::File> loras_with(std::span<const lora::File> all, lora::Apply apply) {
   std::vector<lora::File> files;
   for (const lora::File& f : all) if (f.apply == apply) files.push_back(f);
@@ -288,7 +380,7 @@ Codecs& ensure_codecs(h3_engine& e) {
         .audio_vae = e.options.audio_vae, .tokenizer = e.options.tokenizer, .models = e.options.models,
         .is_vae_encode_int8 = e.options.is_vae_encode_int8, .is_vae_decode_int4 = e.options.is_vae_decode_int4,
         .is_text_int4 = e.options.is_text_int4, .vram_budget = e.options.vram_budget,
-        .is_preload_codecs = e.options.is_preload_codecs,
+        .is_preload_codecs = e.staged_lifecycle ? false : e.options.is_preload_codecs,
     });
   }
   return *e.codecs;
@@ -297,6 +389,7 @@ Codecs& ensure_codecs(h3_engine& e) {
 Cache make_cache(h3_engine& e) {
   Encoders encoders{
       .prepare = [&e](const h3_inputs& in, const Geometry& g, bool np, bool nsh, bool ng, bool ns, bool nkf) {
+        if (e.staged_lifecycle && np && e.model.heap.used() > 0) unload_dit(e, "staged_encode");
         Codecs& codecs = ensure_codecs(e);
         const int pf = (e.active_prompt_frames > 0) ? std::min(g.guide_frames, e.active_prompt_frames) : g.guide_frames;
         const std::size_t need = codecs.encode_scratch_bytes(g, np, nsh, ng, ns, nkf);
@@ -346,13 +439,57 @@ void load_ref_lora(h3_engine& e) {
   e.model.ref_lora = std::move(next_ref);
 }
 
-void load_weights(h3_engine& e) {
+void prepare_deferred_dit(h3_engine& e) {
+  check_file(e.options.checkpoint, "checkpoint");
+  for (const lora::File& f : e.options.loras) check_file(f.path, "LoRA");
+  if (!e.options.dwd_adapter.empty()) check_file(e.options.dwd_adapter, "DWD adapter");
+  e.is_ready = false;
+  const Safetensors file(e.options.checkpoint);
+  const std::string root = file.has("adaln_t_table") ? "" : "model.diffusion_model.";
+  std::optional<Safetensors> overlay;
+  std::string overlay_root;
+  if (has_dit_adapter_tensors(e.options.dwd_adapter)) {
+    overlay.emplace(e.options.dwd_adapter);
+    for (const std::string& name : overlay->names()) {
+      if (name.starts_with("model.diffusion_model.")) { overlay_root = "model.diffusion_model."; break; }
+      if (name.starts_with("diffusion_model.")) { overlay_root = "diffusion_model."; break; }
+    }
+  }
+  auto has_rel = [&](std::string_view rel) {
+    return (overlay && overlay->has(overlay_root + std::string(rel))) || file.has(root + std::string(rel));
+  };
+  e.model.weights = {};
+  e.model.weights.has_audio = has_rel("audio_patch_proj.weight");
+  const auto cfg_it = file.metadata().find("config");
+  const std::string_view cfg_json = (cfg_it != file.metadata().end()) ? std::string_view(cfg_it->second) : std::string_view{};
+  std::int64_t vh_rows = 0;
+  if (overlay && overlay->has(overlay_root + "final_layer.video_out.weight")) {
+    const TensorView& vh = overlay->at(overlay_root + "final_layer.video_out.weight");
+    if (vh.shape.size() == 2) vh_rows = vh.shape[0];
+  } else if (file.has(root + "final_layer.video_out.weight")) {
+    const TensorView& vh = file.at(root + "final_layer.video_out.weight");
+    if (vh.shape.size() == 2) vh_rows = vh.shape[0];
+  }
+  const model::PddConfig pdd = model::parse_pdd_config(cfg_json, vh_rows);
+  e.model.weights.pdd_steps = pdd.steps;
+  e.model.weights.pdd_sigmas = pdd.sigmas;
+  apply_pdd_defaults(e.options, e.model.weights.pdd_steps, e.model.weights.pdd_sigmas, e.model.weights.has_audio);
+  e.model.vram_budget = e.options.vram_budget;
+  e.cache = make_cache(e);
+  e.is_ready = true;
+}
+
+void load_weights(h3_engine& e, bool reset_cache = true) {
   check_file(e.options.checkpoint, "checkpoint");
   for (const lora::File& f : e.options.loras) check_file(f.path, "LoRA");
   if (!e.options.dwd_adapter.empty()) check_file(e.options.dwd_adapter, "DWD adapter");
   e.is_ready = false;
   const bool dwd_has_dit = has_dit_adapter_tensors(e.options.dwd_adapter);
-  const std::vector<lora::File> eff = effective_loras(e.options, dwd_has_dit);
+  bool promoted_bf16_branch = false;
+  const std::vector<lora::File> eff = resolved_loras(e.options, e.model.profile, dwd_has_dit, &promoted_bf16_branch);
+  if (promoted_bf16_branch) {
+    log("lora", "bf16 low-pin streaming: applying fold LoRA(s) via branch path to preserve zero-copy mmap");
+  }
   e.stack = lora::open(eff, model::linears());
   e.model.vram_budget = e.options.vram_budget;
   const std::vector<lora::File> fold_loras = loras_with(eff, lora::Apply::fold);
@@ -384,7 +521,7 @@ void load_weights(h3_engine& e) {
   if (!loras_with(eff, lora::Apply::branch).empty()) model::attach_branches(e.model, e.stack, e.stream);
   else e.model.branch_heap.reset();
   load_ref_lora(e);
-  e.cache = make_cache(e);
+  if (reset_cache) e.cache = make_cache(e);
   e.is_ready = true;
 }
 
@@ -704,27 +841,43 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     s.relay.emit(H3_STAGE_ENCODE_START);
   }
 
-  Codecs& codecs = ensure_codecs(e);
-  const std::size_t eff_budget_bytes = effective_budget_bytes(e);
-  s.wplan = plan_windows(s.geometry.video_t, s.geometry.audio_t, s.geometry.reference_t, e.options.window_frames,
-                         e.options.window_overlap, eff_budget_bytes, s.geometry.height / 16, s.geometry.width / 16);
-  if (s.wplan.is_windowed() && s.eff.cfg_scale > 1.0f)
-    throw std::runtime_error("pack_windows: CFG (--cfg > 1.0) is not supported with windowed MultiDiffusion; use --cfg 1.0 or increase --window-frames");
-  if (s.wplan.is_windowed() && !e.options.dwd_adapter.empty())
-    throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
+  const bool staged = e.staged_lifecycle;
+  if (staged && e.model.heap.used() > 0) unload_dit(e, "staged_encode");
+  {
+    Codecs& codecs = ensure_codecs(e);
+    const std::size_t eff_budget_bytes = effective_budget_bytes(e);
+    s.wplan = plan_windows(s.geometry.video_t, s.geometry.audio_t, s.geometry.reference_t, e.options.window_frames,
+                           e.options.window_overlap, eff_budget_bytes, s.geometry.height / 16, s.geometry.width / 16);
+    if (s.wplan.is_windowed() && s.eff.cfg_scale > 1.0f)
+      throw std::runtime_error("pack_windows: CFG (--cfg > 1.0) is not supported with windowed MultiDiffusion; use --cfg 1.0 or increase --window-frames");
+    if (s.wplan.is_windowed() && !e.options.dwd_adapter.empty())
+      throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
 
-  ScopeGuard finish_codecs{[&] {
-    e.active_gazes = nullptr;
-    e.active_keyframes = nullptr;
-    e.active_prompt_frames = 0;
-    codecs.finish_encode();
-  }};
-  const ConditioningResult cond = encode_conditioning(e, s, codecs, out);
-  pack_dit_request(e, s, codecs, cond, eff_budget_bytes, out);
+    ScopeGuard finish_codecs{[&] {
+      e.active_gazes = nullptr;
+      e.active_keyframes = nullptr;
+      e.active_prompt_frames = 0;
+      codecs.finish_encode();
+    }};
+    const ConditioningResult cond = encode_conditioning(e, s, codecs, out);
+    pack_dit_request(e, s, codecs, cond, eff_budget_bytes, out);
+  }
+  if (staged) {
+    e.codecs.reset();
+    e.model.arena.release();
+    log("lifecycle", "released encoder codecs after Stage 1 encode");
+  }
 }
 
 void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out) {
   auto mark = Clock::now();
+  const bool staged = e.staged_lifecycle;
+  if (e.model.heap.used() == 0) {
+    const auto load_t0 = Clock::now();
+    load_weights(e, false);
+    if (s.relay.fn) s.relay.base.resident_blocks = e.model.resident_blocks;
+    log("lifecycle", std::format("loaded DiT weights for Stage 2 in {:.2f} s", since_ms(load_t0) / 1000.0));
+  }
   if (e.model.branch_heap.is_parked()) e.model.branch_heap.restore(e.stream);
   model::Progress dit_progress{};
   auto attach_progress = [&](int packed_rows, int steps) {
@@ -770,7 +923,7 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
 
   if (!s.wplan.is_windowed()) {
     const std::size_t stage_bytes =
-        (in.request || !s.request.dwd_adapter.empty())
+        (staged || in.request || !s.request.dwd_adapter.empty())
             ? 0
             : ensure_codecs(e).decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
                                                     s.request.audio_t, s.eff_pack.audio_mode);
@@ -801,6 +954,7 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
 }
 
 void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out) {
+  if (e.staged_lifecycle && e.model.heap.used() > 0) unload_dit(e, "staged_decode");
   Codecs& codecs = ensure_codecs(e);
   const std::size_t decode_scratch =
       e.result.dwd_frames.empty()
@@ -849,8 +1003,14 @@ h3_engine* open(const char* const* pairs, int count, h3_progress_fn progress_fn,
   e->model.profile = pick_profile(gpu::read(e->options.device), e->options);
   CUDA_CHECK(cudaStreamCreate(&e->stream));
   e->model.plan = plan::open(effective_attention(e->options));
-  load_weights(*e);
-  if (e->options.is_preload_codecs) ensure_codecs(*e);
+  e->staged_lifecycle = compute_staged_lifecycle(e->options, e->model.profile, 0);
+  if (e->staged_lifecycle) {
+    prepare_deferred_dit(*e);
+    log("lifecycle", "staged RAM lifecycle active: deferring DiT load until after Stage 1 encode");
+  } else {
+    load_weights(*e);
+    if (e->options.is_preload_codecs) ensure_codecs(*e);
+  }
   if (e->options.preview != PreviewMode::on && !progress_fn) write_banner(*e, since_ms(start) / 1000);
   return e.release();
 }
@@ -872,8 +1032,8 @@ void set(h3_engine& e, const char* const* pairs, int count) {
   check_device_select(cudaSetDevice(next.device), next.device, "cudaSetDevice", __FILE__, __LINE__);
   const gpu::Profile profile = pick_profile(gpu::read(next.device), next);
 
-  const std::vector<lora::File> next_eff = effective_loras(next, has_dit_adapter_tensors(next.dwd_adapter));
-  const std::vector<lora::File> cur_eff = effective_loras(e.options, has_dit_adapter_tensors(e.options.dwd_adapter));
+  const std::vector<lora::File> next_eff = resolved_loras(next, profile, has_dit_adapter_tensors(next.dwd_adapter));
+  const std::vector<lora::File> cur_eff = resolved_loras(e.options, e.model.profile, has_dit_adapter_tensors(e.options.dwd_adapter));
 
   const bool device_changed = next.device != e.options.device;
   const bool is_reload =
@@ -886,14 +1046,19 @@ void set(h3_engine& e, const char* const* pairs, int count) {
                                    next.codec_opsd.lora != e.options.codec_opsd.lora ||
                                    next.codec_opsd.lora_strength != e.options.codec_opsd.lora_strength;
   const bool is_recache = is_recodecs || identity_of(next) != identity_of(e.options);
+  const bool next_staged = (is_reload || is_recodecs)
+                               ? compute_staged_lifecycle(next, profile, engine_held_host_bytes(e))
+                               : e.staged_lifecycle;
 
   const Options before = e.options;
   const gpu::Profile prev_profile = e.model.profile;
   const std::string prev_gpu = e.gpu_name;
+  const bool prev_staged = e.staged_lifecycle;
   bool switched_device = false, replaced_plan = false;
 
   try {
     e.model.profile = profile;
+    e.staged_lifecycle = next_staged;
     if (device_changed) {
       switch_device_and_plan(e, before.device, next.device, effective_attention(next));
       switched_device = replaced_plan = true;
@@ -903,20 +1068,32 @@ void set(h3_engine& e, const char* const* pairs, int count) {
     }
     e.options = next, e.model.vram_budget = next.vram_budget;
     if (is_reload) {
-      load_weights(e);
+      if (next_staged) {
+        unload_dit(e);
+        prepare_deferred_dit(e);
+      } else {
+        load_weights(e);
+      }
     } else {
-      if (is_rebranch) { e.stack = lora::open(next_eff, model::linears()); model::attach_branches(e.model, e.stack, e.stream); }
-      if (is_ref_lora_changed) load_ref_lora(e);
+      if (e.model.heap.used() > 0) {
+        if (is_rebranch) { e.stack = lora::open(next_eff, model::linears()); model::attach_branches(e.model, e.stack, e.stream); }
+        if (is_ref_lora_changed) load_ref_lora(e);
+      } else if (!next_staged) {
+        load_weights(e);
+      }
       if (is_recache) e.cache = make_cache(e);
     }
-    if (!is_recodecs && is_preload_changed) {
-      if (e.codecs) e.codecs->configure(e.options.vram_budget, e.options.is_preload_codecs);
-      else if (e.options.is_preload_codecs) ensure_codecs(e);
-    } else if (is_recodecs && e.options.is_preload_codecs) {
-      ensure_codecs(e);
+    if (!next_staged) {
+      if (!is_recodecs && is_preload_changed) {
+        if (e.codecs) e.codecs->configure(e.options.vram_budget, e.options.is_preload_codecs);
+        else if (e.options.is_preload_codecs) ensure_codecs(e);
+      } else if (is_recodecs && e.options.is_preload_codecs) {
+        ensure_codecs(e);
+      }
     }
   } catch (...) {
     e.options = before, e.model.vram_budget = before.vram_budget, e.model.profile = prev_profile, e.gpu_name = prev_gpu;
+    e.staged_lifecycle = prev_staged;
     if (is_reload) e.is_ready = false;
     try {
       if (switched_device) switch_device_and_plan(e, next.device, before.device, effective_attention(before));
@@ -984,7 +1161,8 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
 void free_vram(h3_engine& e) {
   CUDA_CHECK(cudaSetDevice(e.options.device));
   if (e.stream) CUDA_CHECK(cudaStreamSynchronize(e.stream));
-  park_heaps(e);
+  if (e.staged_lifecycle || e.model.stream_pieces.staged) unload_dit(e, "free_vram");
+  else park_heaps(e);
   e.codecs.reset();
   if (e.stream) CUDA_CHECK(cudaStreamSynchronize(e.stream));
 }
