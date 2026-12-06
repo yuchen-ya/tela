@@ -41,6 +41,54 @@ LIGHTX2V_FL2V_8STEP_KNOTS = (
 )
 
 
+def _parse_shift_video(shift_str: str) -> float:
+    s = (shift_str or "").strip()
+    if not s:
+        return 12.0
+    part = s.split("/", 1)[0].strip()
+    try:
+        v = float(part)
+        return v if v > 0.0 else 12.0
+    except ValueError:
+        return 12.0
+
+
+def _compute_comfy_beta_knots(steps: int, shift_video: float, alpha: float = 0.6, beta: float = 0.6) -> str:
+    n = max(1, int(steps))
+    try:
+        import comfy.model_sampling as ms
+        import comfy.samplers as cs
+
+        sampling = ms.ModelSamplingAV()
+        sampling.set_parameters(shift=float(shift_video), audio_shift=3.0)
+        sigs = [float(x) for x in cs.beta_scheduler(sampling, n, alpha=alpha, beta=beta)]
+    except Exception:
+        import numpy as np
+        import scipy.stats
+
+        t_grid = np.arange(1, 1001, dtype=np.float64) / 1000.0
+        table = (shift_video * t_grid) / (1.0 + (shift_video - 1.0) * t_grid)
+        ts = 1.0 - np.linspace(0.0, 1.0, n, endpoint=False)
+        ts = np.rint(scipy.stats.beta.ppf(ts, alpha, beta) * (len(table) - 1))
+        sigs = []
+        last_t = -1
+        for t in ts:
+            ti = int(t)
+            if ti != last_t:
+                sigs.append(float(table[ti]))
+            last_t = ti
+        sigs.append(0.0)
+
+    # Guarantee strictly decreasing positive sigmas ending at 0.0 for Tela parse_knots
+    dedup: list[float] = []
+    for v in sigs:
+        if not dedup or v < dedup[-1] - 1e-7:
+            dedup.append(v)
+    if dedup[-1] != 0.0:
+        dedup.append(0.0)
+    return ",".join(f"{v:.7g}" for v in dedup)
+
+
 class _AnyType(str):
     def __ne__(self, __value: object) -> bool:
         return False
@@ -336,6 +384,7 @@ class TelaH3Generate:
                 "frames": ("INT", {"default": 107, "min": 5, "max": 1440, "step": 1}),
                 "steps": ("INT", {"default": 0, "min": 0, "max": 100, "step": 1}),
                 "sampler": (["auto", "lcm", "euler", "piflow"], {"default": "auto"}),
+                "scheduler": (["auto", "simple", "beta"], {"default": "auto"}),
                 "shift": ("STRING", {"default": "12/3"}),
                 "cfg": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 20.0, "step": 0.1}),
                 "seed": ("INT", {"default": 42, "min": -1, "max": 0xFFFFFFFF}),
@@ -385,6 +434,7 @@ class TelaH3Generate:
         frames,
         steps,
         sampler,
+        scheduler,
         shift,
         cfg,
         seed,
@@ -472,20 +522,28 @@ class TelaH3Generate:
             knots_clean = (knots or "").strip()
             shift_clean = (shift or "").strip()
             eff_sampler = sampler
+            eff_scheduler = (scheduler or "auto").strip().lower()
             eff_steps = int(steps)
 
             if eff_sampler == "auto":
-                if is_fl2v_turbo8 and not knots_clean and eff_steps == 0:
+                if is_fl2v_turbo8 and not knots_clean and eff_steps == 0 and eff_scheduler == "auto":
                     eff_sampler = "euler"
                     knots_clean = LIGHTX2V_FL2V_8STEP_KNOTS
                     if not shift_clean or shift_clean == "12/3":
                         shift_clean = "6/3"
-                elif is_pika6 and not knots_clean and eff_steps == 0:
+                elif is_pika6 and not knots_clean and eff_steps == 0 and eff_scheduler == "auto":
                     eff_sampler = "lcm"
-                elif eff_steps > 0:
+                elif eff_scheduler == "beta" or eff_steps > 0:
                     eff_sampler = "euler"
                 else:
                     eff_sampler = "lcm"
+
+            if not knots_clean and eff_scheduler == "beta":
+                beta_steps = eff_steps if eff_steps > 0 else 18
+                knots_clean = _compute_comfy_beta_knots(beta_steps, _parse_shift_video(shift_clean))
+                eff_steps = 0
+            elif not knots_clean and eff_scheduler == "simple" and eff_steps == 0:
+                eff_steps = 18
 
             if shift_clean:
                 opts.append(f"shift={shift_clean}")
