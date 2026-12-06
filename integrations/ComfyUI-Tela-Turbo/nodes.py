@@ -498,8 +498,21 @@ class TelaH3Generate:
                 save_audio_to_wav(ref_audio, ap)
                 refs.append(ap)
 
+            eff_scheduler = (scheduler or "auto").strip().lower()
+            eff_spark_warmup = float(spark_warmup)
+            eff_spark_topk = float(spark_topk)
+            eff_preset = speed_preset
+
+            # Beta scheduler clusters early steps near sigma~0.99; keep first ~40% steps dense + FP8 attn
+            # when the user leaves spark_mode on "auto", preventing premature sparse-attention object loss.
+            if eff_scheduler == "beta" and spark_mode == "auto":
+                eff_spark_warmup = max(eff_spark_warmup, 0.40)
+                eff_spark_topk = max(eff_spark_topk, 0.18)
+                if eff_preset == SPEED_PRESETS[0]:
+                    eff_preset = SPEED_PRESETS[1]
+
             quant, opts = _build_quant_and_spark_options(
-                checkpoint, speed_preset, spark_mode, spark_warmup, spark_topk
+                checkpoint, eff_preset, spark_mode, eff_spark_warmup, eff_spark_topk
             )
             opts.extend(_build_lora_options(checkpoint, lora_stack))
 
@@ -522,7 +535,6 @@ class TelaH3Generate:
             knots_clean = (knots or "").strip()
             shift_clean = (shift or "").strip()
             eff_sampler = sampler
-            eff_scheduler = (scheduler or "auto").strip().lower()
             eff_steps = int(steps)
 
             if eff_sampler == "auto":
